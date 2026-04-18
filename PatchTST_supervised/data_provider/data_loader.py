@@ -394,3 +394,112 @@ class Dataset_Pred(Dataset):
 
     def inverse_transform(self, data):
         return self.scaler.inverse_transform(data)
+
+
+class Dataset_DuckDB(Dataset):
+    TABLE_NAME = 'patchtst_panel_v1'
+    CHANNEL_COLS = ('logret', 'logvol', 'hl_range')  # overridable in subclasses
+
+    def __init__(self, root_path, flag='train', size=None,
+                 features='M', data_path='kairos.duckdb',
+                 target=None, scale=True, timeenc=0, freq='d'):
+        if size is None:
+            self.seq_len, self.label_len, self.pred_len = 336, 48, 20
+        else:
+            self.seq_len, self.label_len, self.pred_len = size
+
+        assert flag in ('train', 'val', 'test')
+        self.set_type = {'train': 0, 'val': 1, 'test': 2}[flag]
+
+        self.features = features
+        self.target = target
+        self.scale = scale
+        self.timeenc = timeenc
+        self.freq = freq
+        self.root_path = root_path
+        self.data_path = data_path
+
+        self.__read_data__()
+
+    def __read_data__(self):
+        import duckdb
+
+        if self.root_path.endswith('.duckdb'):
+            db_path = self.root_path
+        else:
+            db_path = os.path.join(self.root_path, self.data_path)
+
+        con = duckdb.connect(db_path, read_only=True)
+        df = con.sql(f"""
+            SELECT ticker, date, logret, logvol, hl_range
+            FROM main.{self.TABLE_NAME}
+            ORDER BY date, ticker
+        """).df()
+        con.close()
+
+        self.tickers = sorted(df['ticker'].unique().tolist())
+        wide = df.pivot(index='date', columns='ticker',
+                        values=list(self.CHANNEL_COLS))
+        # pivot yields MultiIndex cols (channel, ticker); swap so ticker is outermost.
+        wide = wide.swaplevel(axis=1)
+        col_order = [(t, c) for t in self.tickers for c in self.CHANNEL_COLS]
+        wide = wide[col_order]
+        wide.columns = [f"{t}__{c}" for t, c in col_order]
+        wide = wide.sort_index()
+
+        # First row has logret NaN for every ticker (no prior close); drop it.
+        wide = wide.dropna(how='any')
+        self.feature_cols = list(wide.columns)
+
+        dates = pd.to_datetime(wide.index)
+        n = len(wide)
+        num_train = int(n * 0.7)
+        num_test = int(n * 0.2)
+        num_vali = n - num_train - num_test
+        border1s = [0, num_train - self.seq_len, n - num_test - self.seq_len]
+        border2s = [num_train, num_train + num_vali, n]
+        border1, border2 = border1s[self.set_type], border2s[self.set_type]
+
+        values = wide.values.astype('float32')
+        self.scaler = StandardScaler()
+        if self.scale:
+            self.scaler.fit(values[border1s[0]:border2s[0]])
+            values = self.scaler.transform(values).astype('float32')
+
+        df_stamp = pd.DataFrame({'date': dates[border1:border2]})
+        if self.timeenc == 0:
+            df_stamp['month'] = df_stamp['date'].dt.month
+            df_stamp['day'] = df_stamp['date'].dt.day
+            df_stamp['weekday'] = df_stamp['date'].dt.weekday
+            df_stamp['hour'] = 0
+            data_stamp = df_stamp.drop(columns=['date']).values
+        else:
+            data_stamp = time_features(pd.to_datetime(df_stamp['date'].values),
+                                       freq=self.freq)
+            data_stamp = data_stamp.transpose(1, 0)
+
+        self.data_x = values[border1:border2]
+        self.data_y = values[border1:border2]
+        self.data_stamp = data_stamp
+
+    def __getitem__(self, index):
+        s_begin = index
+        s_end = s_begin + self.seq_len
+        r_begin = s_end - self.label_len
+        r_end = r_begin + self.label_len + self.pred_len
+        return (
+            self.data_x[s_begin:s_end],
+            self.data_y[r_begin:r_end],
+            self.data_stamp[s_begin:s_end],
+            self.data_stamp[r_begin:r_end],
+        )
+
+    def __len__(self):
+        return len(self.data_x) - self.seq_len - self.pred_len + 1
+
+    def inverse_transform(self, data):
+        return self.scaler.inverse_transform(data)
+
+
+class Dataset_DuckDB_Logret(Dataset_DuckDB):
+    CHANNEL_COLS = ('logret',)
